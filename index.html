@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Sound Streamer</title>
+    <style>
+        :root {
+            --bg-color: #0F172A;
+            --card-bg: #1E293B;
+            --primary: #8B5CF6;
+            --accent: #06B6D4;
+            --text-main: #F8FAFC;
+            --text-muted: #94A3B8;
+        }
+
+        body {
+            background-color: var(--bg-color);
+            color: var(--text-main);
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+            margin: 0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            overflow: hidden;
+        }
+
+        .container {
+            background: var(--card-bg);
+            padding: 2rem;
+            border-radius: 24px;
+            box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04);
+            text-align: center;
+            max-width: 400px;
+            width: 90%;
+            border: 1px solid rgba(255, 255, 255, 0.05);
+        }
+
+        h1 {
+            font-size: 2rem;
+            margin-bottom: 0.5rem;
+            background: linear-gradient(to right, var(--primary), var(--accent));
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+
+        .status {
+            font-size: 0.875rem;
+            color: var(--text-muted);
+            margin-bottom: 2rem;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+        }
+
+        .indicator {
+            width: 8px;
+            height: 8px;
+            background-color: #EF4444;
+            border-radius: 50%;
+            box-shadow: 0 0 12px #EF4444;
+        }
+
+        .indicator.active {
+            background-color: #10B981;
+            box-shadow: 0 0 12px #10B981;
+        }
+
+        canvas {
+            width: 100%;
+            height: 120px;
+            background: #00000020;
+            border-radius: 12px;
+            margin-bottom: 2rem;
+        }
+
+        button {
+            background: linear-gradient(135deg, var(--primary), var(--accent));
+            border: none;
+            padding: 12px 32px;
+            border-radius: 100px;
+            color: white;
+            font-weight: 600;
+            font-size: 1rem;
+            cursor: pointer;
+            transition: transform 0.2s, box-shadow 0.2s;
+            box-shadow: 0 4px 14px 0 rgba(139, 92, 246, 0.39);
+        }
+
+        button:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 6px 20px rgba(139, 92, 246, 0.23);
+        }
+
+        button:active {
+            transform: scale(0.98);
+        }
+
+        button:disabled {
+            opacity: 0.7;
+            cursor: not-allowed;
+            filter: grayscale(1);
+        }
+    </style>
+</head>
+
+<body>
+    <div class="container">
+        <h1>Live Surround</h1>
+        <div class="status">
+            <div id="statusIndicator" class="indicator"></div>
+            <span id="statusText">Disconnected</span>
+        </div>
+
+        <canvas id="visualizer"></canvas>
+
+        <button id="startBtn">Start Listening</button>
+    </div>
+
+    <script>
+        const startBtn = document.getElementById('startBtn');
+        const canvas = document.getElementById('visualizer');
+        const ctx = canvas.getContext('2d');
+        const statusText = document.getElementById('statusText');
+        const statusIndicator = document.getElementById('statusIndicator');
+
+        let audioContext;
+        let ws;
+        let nextStartTime = 0;
+        let isRunning = false;
+        let analyser;
+        let dataArray;
+
+        // Visualizer Setup
+        function setupVisualizer() {
+            canvas.width = canvas.offsetWidth * window.devicePixelRatio;
+            canvas.height = canvas.offsetHeight * window.devicePixelRatio;
+            ctx.scale(window.devicePixelRatio, window.devicePixelRatio);
+        }
+        setupVisualizer();
+        window.addEventListener('resize', setupVisualizer);
+
+        function draw() {
+            if (!analyser) return;
+            requestAnimationFrame(draw);
+
+            analyser.getByteFrequencyData(dataArray);
+
+            ctx.fillStyle = '#1E293B'; // Clear with card bg color or transparent
+            ctx.clearRect(0, 0, canvas.width, canvas.height); // Use clearRect for transparency
+
+            const barWidth = (canvas.width / 2) / dataArray.length; // Taking into account pixel ratio for width calc is tricky, simpler is just canvas.width
+            // Actually, let's use the layout width for drawing calculations
+            const width = canvas.offsetWidth;
+            const height = canvas.offsetHeight;
+
+            const barCount = 30; // Fewer bars for cleaner look
+            const step = Math.floor(dataArray.length / barCount);
+
+            const gap = 4;
+            const bWidth = (width - (gap * (barCount - 1))) / barCount;
+
+            for (let i = 0; i < barCount; i++) {
+                const value = dataArray[i * step];
+                const percent = value / 255;
+                const bHeight = percent * height;
+
+                // Gradient
+                const gradient = ctx.createLinearGradient(0, height - bHeight, 0, height);
+                gradient.addColorStop(0, '#06B6D4');
+                gradient.addColorStop(1, '#8B5CF6');
+
+                ctx.fillStyle = gradient;
+
+                // Rounded tops
+                ctx.beginPath();
+                ctx.roundRect(i * (bWidth + gap), height - bHeight, bWidth, bHeight, 4);
+                ctx.fill();
+            }
+        }
+
+
+        startBtn.addEventListener('click', async () => {
+            if (isRunning) return;
+
+            try {
+                audioContext = new (window.AudioContext || window.webkitAudioContext)({
+                    sampleRate: 16000, // Match Flutter recorder settings
+                });
+
+                // Analyser for visualizer
+                analyser = audioContext.createAnalyser();
+                analyser.fftSize = 256;
+                dataArray = new Uint8Array(analyser.frequencyBinCount);
+
+                // Resume context if suspended
+                if (audioContext.state === 'suspended') {
+                    await audioContext.resume();
+                }
+
+                connectWebSocket();
+
+                startBtn.textContent = 'Listening...';
+                startBtn.disabled = true;
+                isRunning = true;
+                draw();
+
+            } catch (e) {
+                console.error('Audio Context Error:', e);
+                alert('Could not start audio engine.');
+            }
+        });
+
+        function connectWebSocket() {
+            const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+
+            // 1. Check for 'backend' query parameter
+            const params = new URLSearchParams(window.location.search);
+            const backendParam = params.get('backend');
+
+            if (backendParam) {
+                console.log('Using backend from query param:', backendParam);
+                ws = new WebSocket(backendParam);
+            } else {
+                // 2. Check if we are hosted (e.g. Vercel)
+                const isHosted = window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1';
+
+                if (isHosted) {
+                    console.log('Hosted environment detected, using production backend');
+                    ws = new WebSocket('wss://streamer-backend-d1ho.onrender.com/ws');
+                } else {
+                    // 3. Fallback to local dev
+                    console.log('Local environment detected');
+                    // If served from the same express server, use relative path
+                    ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+
+                    // Or if running standalone via Live Server, default to standard local backend port
+                    if (window.location.port === '5500' || window.location.port === '8080') {
+                        ws = new WebSocket(`ws://localhost:5008/ws`);
+                    }
+                }
+            }
+
+            ws.binaryType = 'arraybuffer';
+
+            ws.onopen = () => {
+                console.log('Connected to WS');
+                statusText.textContent = 'Live Connected';
+                statusIndicator.classList.add('active');
+            };
+
+            ws.onclose = () => {
+                console.log('Disconnected from WS');
+                statusText.textContent = 'Disconnected';
+                statusIndicator.classList.remove('active');
+                setTimeout(connectWebSocket, 3000); // Auto reconnect
+            };
+
+            ws.onmessage = async (event) => {
+                if (event.data instanceof ArrayBuffer) {
+                    playAudioChunk(event.data);
+                }
+            };
+        }
+
+        function playAudioChunk(arrayBuffer) {
+            // PCM 16-bit is signed integer (Int16)
+            const int16Data = new Int16Array(arrayBuffer);
+            const float32Data = new Float32Array(int16Data.length);
+
+            // Convert Int16 to Float32 (-1.0 to 1.0)
+            for (let i = 0; i < int16Data.length; i++) {
+                float32Data[i] = int16Data[i] / 32768.0;
+            }
+
+            const buffer = audioContext.createBuffer(1, float32Data.length, 16000); // 1 channel, 16kHz
+            buffer.getChannelData(0).set(float32Data);
+
+            const source = audioContext.createBufferSource();
+            source.buffer = buffer;
+
+            // Connect to analyser then to destination
+            source.connect(analyser);
+            analyser.connect(audioContext.destination);
+
+            // Scheduling
+            const currentTime = audioContext.currentTime;
+
+            // If we fall behind, reset nextStartTime to now (with a small buffer)
+            // This happens if packets are late or network jitter
+            if (nextStartTime < currentTime) {
+                nextStartTime = currentTime + 0.05; // 50ms buffer
+            }
+
+            source.start(nextStartTime);
+
+            // Increment next start time by duration of this buffer
+            nextStartTime += buffer.duration;
+        }
+
+    </script>
+</body>
+
+</html>
